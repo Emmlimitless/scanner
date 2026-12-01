@@ -4,16 +4,18 @@ Data: FOREXCOM feed via TradingView only (no fallback).
 
 Pattern (all three candles consecutive):
   Candle 1: any candle (the "mother" candle)
-  Candle 2: inside candle of candle 1 (lower high AND higher low)
+  Candle 2: inside candle of candle 1
   Candle 3: CLOSES above the highest wick of candles 1 and 2 (bullish breakout),
             or CLOSES below the lowest wick of candles 1 and 2 (bearish breakout)
-An alert is sent only after candle 3 has fully closed.
+An alert is sent only after candle 3 has fully closed AND the signal has been
+re-confirmed with a fresh, separate data request for that pair.
 
 Each run checks the last few closed candles, so a delayed run still catches signals.
 Alerted candles are remembered in state.json (the workflow commits this file).
 """
 
 import json
+import logging
 import os
 import sys
 import time
@@ -22,6 +24,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
+# ---------- Settings you may want to change ----------
+# True : candle 2's high may EQUAL candle 1's high, and/or its low may EQUAL candle 1's low
+#        (wicks included, whether or not either candle has a wick) and still count as inside.
+# False: candle 2 must have a strictly LOWER high AND strictly HIGHER low than candle 1.
+INSIDE_ALLOW_EQUAL = True
+# -----------------------------------------------------
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -46,6 +55,8 @@ PAIRS = [
     "CADJPY", "CADCHF", "CHFJPY", "NZDJPY", "NZDCHF", "NZDCAD",
 ]
 
+logging.getLogger("tvDatafeed").setLevel(logging.ERROR)  # silence per-request login warnings
+
 
 def log(msg):
     print(f"[{datetime.now(timezone.utc):%H:%M:%S} UTC] {msg}", flush=True)
@@ -66,26 +77,36 @@ def save_state(state):
 # ---------- Data (FOREXCOM via TradingView) ----------
 # Rows are (candle_open_epoch, open, high, low, close), oldest first,
 # and may include the still-forming candle.
-_tv = None
+_base = None   # logged-in client, used only to obtain the auth token
 
 
 def connect_tv():
-    global _tv
+    global _base
     try:
         from tvDatafeed import TvDatafeed
-        _tv = TvDatafeed(TV_USER, TV_PASS) if (TV_USER and TV_PASS) else TvDatafeed()
+        _base = TvDatafeed(TV_USER, TV_PASS) if (TV_USER and TV_PASS) else TvDatafeed()
         log("TradingView connected" + (" (logged in)" if TV_USER and TV_PASS else " (no login)"))
     except Exception as e:
-        _tv = None
+        _base = None
         log(f"TradingView connection failed: {e}")
 
 
+def new_client():
+    """A brand-new client per request. Clients must NOT be shared between threads:
+    the library keeps its websocket/session on the object, so sharing mixes up pairs."""
+    from tvDatafeed import TvDatafeed
+    client = TvDatafeed()
+    client.token = _base.token
+    return client
+
+
 def fetch_tv(pair):
-    if _tv is None:
+    if _base is None:
         return None
     try:
         from tvDatafeed import Interval
-        df = _tv.get_hist(symbol=pair, exchange=EXCHANGE, interval=Interval.in_5_minute, n_bars=10)
+        df = new_client().get_hist(symbol=pair, exchange=EXCHANGE,
+                                   interval=Interval.in_5_minute, n_bars=10)
         if df is None or len(df) < 4:
             return None
         return [
@@ -98,6 +119,35 @@ def fetch_tv(pair):
         return None
 
 
+def fetch_all(pairs):
+    out = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for pair, rows in zip(pairs, pool.map(fetch_tv, pairs)):
+            if rows:
+                out[pair] = rows
+    return out
+
+
+def fix_duplicates(data):
+    """Different pairs should never have identical recent candles. If they do, the data got
+    mixed up: refetch those pairs one at a time."""
+    seen = {}
+    for pair, rows in data.items():
+        key = tuple(rows[-4:])
+        seen.setdefault(key, []).append(pair)
+    suspects = [p for group in seen.values() if len(group) > 1 for p in group]
+    if not suspects:
+        return
+    log(f"Identical candles across pairs {suspects}; refetching one by one")
+    for pair in suspects:
+        rows = fetch_tv(pair)
+        if rows:
+            data[pair] = rows
+        else:
+            data.pop(pair, None)
+        time.sleep(0.5)
+
+
 # ---------- Pattern logic ----------
 def closed_rows(rows, boundary):
     return sorted(r for r in rows if r[0] < boundary)  # drop the still-forming candle
@@ -106,6 +156,12 @@ def closed_rows(rows, boundary):
 def newest_closed_ts(rows, boundary):
     c = closed_rows(rows, boundary) if rows else []
     return c[-1][0] if c else 0
+
+
+def is_inside(h1, l1, h2, l2):
+    if INSIDE_ALLOW_EQUAL:
+        return h2 <= h1 and l2 >= l1
+    return h2 < h1 and l2 > l1
 
 
 def find_signals(rows, boundary, last_alerted_ts):
@@ -124,7 +180,7 @@ def find_signals(rows, boundary, last_alerted_ts):
         _, _, h1, l1, _ = c1
         _, _, h2, l2, _ = c2
         close3 = c3[4]
-        if not (h2 < h1 and l2 > l1):                    # candle 2 must be inside candle 1
+        if not is_inside(h1, l1, h2, l2):                # candle 2 must be inside candle 1
             continue
         top, bottom = max(h1, h2), min(l1, l2)           # highest wick / lowest wick of both candles
         if close3 > top:                                 # closes above both candles (wicks included)
@@ -132,6 +188,18 @@ def find_signals(rows, boundary, last_alerted_ts):
         elif close3 < bottom:                            # closes below both candles (wicks included)
             out.append((ts3, "Bearish", close3, h1, l1))
     return out
+
+
+def confirm_signal(pair, signal, boundary):
+    """Re-fetch this one pair with a fresh connection and make sure the same signal appears."""
+    time.sleep(1)
+    rows = fetch_tv(pair)
+    if not rows:
+        return None
+    for s in find_signals(rows, boundary, 0):
+        if s[0] == signal[0] and s[1] == signal[1]:
+            return s
+    return None
 
 
 # ---------- Telegram ----------
@@ -160,17 +228,14 @@ def main():
 
     state = load_state()
     connect_tv()
-    if _tv is None:
+    if _base is None:
         log("No data source available; exiting")
         return
 
     data = {}
     pending = list(PAIRS)
     for attempt in range(MAX_RETRIES + 1):
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for pair, rows in zip(pending, pool.map(fetch_tv, pending)):
-                if rows:
-                    data[pair] = rows
+        data.update(fetch_all(pending))
         pending = [p for p in PAIRS if newest_closed_ts(data.get(p), boundary) < boundary - TF]
         if not pending:
             break
@@ -180,6 +245,7 @@ def main():
         else:
             break
 
+    fix_duplicates(data)
     log(f"Data from FOREXCOM/TradingView for {len(data)} of {len(PAIRS)} pairs")
 
     new_state, lines = dict(state), []
@@ -188,15 +254,20 @@ def main():
         if not rows:
             continue
         signals = find_signals(rows, boundary, state.get(pair, 0))
-        if signals:
-            ts3, direction, close3, h1, l1 = signals[-1]
-            d = 3 if "JPY" in pair else 5
-            closed_at = datetime.fromtimestamp(ts3 + TF, timezone.utc).strftime("%H:%M")
-            lines.append(
-                f"{pair}: {direction} breakout, closed {close3:.{d}f} "
-                f"(range {l1:.{d}f}-{h1:.{d}f}) at {closed_at} UTC"
-            )
-            new_state[pair] = ts3
+        if not signals:
+            continue
+        confirmed = confirm_signal(pair, signals[-1], boundary)
+        if confirmed is None:
+            log(f"{pair}: signal did NOT re-confirm on a fresh request; ignored")
+            continue
+        ts3, direction, close3, h1, l1 = confirmed
+        d = 3 if "JPY" in pair else 5
+        closed_at = datetime.fromtimestamp(ts3 + TF, timezone.utc).strftime("%H:%M")
+        lines.append(
+            f"{pair}: {direction} breakout, closed {close3:.{d}f} "
+            f"(range {l1:.{d}f}-{h1:.{d}f}) at {closed_at} UTC"
+        )
+        new_state[pair] = ts3
 
     if lines:
         text = "5m inside-candle breakout:\n" + "\n".join(lines)
