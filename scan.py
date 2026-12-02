@@ -11,7 +11,7 @@ An alert is sent only after candle 3 has fully closed AND the signal has been
 re-confirmed with a fresh, separate data request for that pair.
 
 Each run checks the last few closed candles, so a delayed run still catches signals.
-Alerted candles are remembered in state.json (the workflow commits this file).
+Alerted candles are remembered in state.json (the workflow saves it in the GitHub cache).
 """
 
 import json
@@ -72,6 +72,11 @@ def load_state():
 
 def save_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True))
+    # Tell the workflow that state changed, so it saves the file to the cache.
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a") as f:
+            f.write("state_changed=true\n")
 
 
 # ---------- Data (FOREXCOM via TradingView) ----------
