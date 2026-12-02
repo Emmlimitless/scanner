@@ -8,7 +8,7 @@ on:
     - cron: "3,18,33,48 * * * *"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: inside-candle-scan
@@ -26,10 +26,18 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      - name: Restore alert state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
       - name: Scan for inside candles
+        id: scan
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -38,12 +46,8 @@ jobs:
         run: python scan.py
 
       - name: Save alert state
-        run: |
-          if [ -n "$(git status --porcelain state.json 2>/dev/null)" ]; then
-            git config user.name "scanner-bot"
-            git config user.email "scanner-bot@users.noreply.github.com"
-            git add state.json
-            git commit -m "Update alert state"
-            git pull --rebase
-            git push
-          fi
+        if: steps.scan.outputs.state_changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
