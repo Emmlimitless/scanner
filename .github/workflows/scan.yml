@@ -34,11 +34,7 @@ jobs:
           restore-keys: state-
 
       - name: Install dependencies (with retries)
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          # Authenticated GitHub access avoids anonymous clone failures
-          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
           for attempt in 1 2 3 4; do
             if pip install -r requirements.txt; then
               exit 0
