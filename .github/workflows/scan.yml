@@ -17,7 +17,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
 
@@ -33,8 +33,22 @@ jobs:
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install dependencies (with retries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Authenticated GitHub access avoids anonymous clone failures
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          for attempt in 1 2 3 4; do
+            if pip install -r requirements.txt; then
+              exit 0
+            fi
+            echo "Install failed (attempt $attempt of 4)"
+            if [ "$attempt" -lt 4 ]; then
+              sleep $((attempt * 10))
+            fi
+          done
+          exit 1
 
       - name: Scan for inside candles
         id: scan
