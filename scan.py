@@ -1,6 +1,6 @@
 """
 Run-once 3-candle breakout scanner for GitHub Actions (5-minute timeframe, 28 pairs).
-Data: FOREXCOM feed via TradingView only (no fallback).
+Data: FOREXCOM feed via TradingView (tvdatafeed-enhanced from PyPI), no fallback source.
 
 Pattern (all three candles consecutive):
   Candle 1: any candle (the "mother" candle)
@@ -17,9 +17,9 @@ Alerted candles are remembered in state.json (the workflow saves it in the GitHu
 import json
 import logging
 import os
+import signal
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +39,8 @@ TV_PASS = os.environ.get("TV_PASSWORD", "").strip()
 
 EXCHANGE = "FOREXCOM"
 TF = 300                 # 5-minute candles, in seconds
+N_BARS = 10              # candles requested per pair
+LOGIN_TIMEOUT = 45       # seconds to wait for a TradingView login before giving up on it
 LOOKBACK_CANDLES = 3     # how many recent closed candles a run may alert on (as candle 3)
 MAX_RETRIES = 3          # re-fetch if the newest candle hasn't appeared yet
 RETRY_WAIT = 12          # seconds between retries
@@ -55,7 +57,7 @@ PAIRS = [
     "CADJPY", "CADCHF", "CHFJPY", "NZDJPY", "NZDCHF", "NZDCAD",
 ]
 
-logging.getLogger("tvDatafeed").setLevel(logging.ERROR)  # silence per-request login warnings
+logging.getLogger("tvDatafeed").setLevel(logging.ERROR)  # keep the logs readable
 
 
 def log(msg):
@@ -82,52 +84,87 @@ def save_state(state):
 # ---------- Data (FOREXCOM via TradingView) ----------
 # Rows are (candle_open_epoch, open, high, low, close), oldest first,
 # and may include the still-forming candle.
-_base = None   # logged-in client, used only to obtain the auth token
+_tv = None
+
+
+def _login_timeout(signum, frame):
+    raise TimeoutError("TradingView login timed out")
 
 
 def connect_tv():
-    global _base
-    try:
-        from tvDatafeed import TvDatafeed
-        _base = TvDatafeed(TV_USER, TV_PASS) if (TV_USER and TV_PASS) else TvDatafeed()
-        log("TradingView connected" + (" (logged in)" if TV_USER and TV_PASS else " (no login)"))
-    except Exception as e:
-        _base = None
-        log(f"TradingView connection failed: {e}")
-
-
-def new_client():
-    """A brand-new client per request. Clients must NOT be shared between threads:
-    the library keeps its websocket/session on the object, so sharing mixes up pairs."""
+    global _tv
     from tvDatafeed import TvDatafeed
-    client = TvDatafeed()
-    client.token = _base.token
-    return client
+    _tv = None
+    if TV_USER and TV_PASS:
+        try:
+            signal.signal(signal.SIGALRM, _login_timeout)
+            signal.alarm(LOGIN_TIMEOUT)   # a CAPTCHA prompt must not hang the run
+            _tv = TvDatafeed(TV_USER, TV_PASS)
+            log("TradingView connected (logged in)")
+        except Exception as e:
+            _tv = None
+            log(f"TradingView login failed ({e}); trying without login")
+        finally:
+            signal.alarm(0)
+    if _tv is None:
+        try:
+            _tv = TvDatafeed()
+            log("TradingView connected (no login: data may be limited)")
+        except Exception as e:
+            _tv = None
+            log(f"TradingView connection failed: {e}")
 
 
-def fetch_tv(pair):
-    if _base is None:
+def df_to_rows(df):
+    if df is None or len(df) < 4:
         return None
     try:
-        from tvDatafeed import Interval
-        df = new_client().get_hist(symbol=pair, exchange=EXCHANGE,
-                                   interval=Interval.in_5_minute, n_bars=10)
-        if df is None or len(df) < 4:
-            return None
         return [
             (int(idx.to_pydatetime().timestamp()),
              float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]))
             for idx, r in df.iterrows()
         ]
     except Exception as e:
+        log(f"Could not read candle data: {e}")
+        return None
+
+
+def fetch_one(pair):
+    """Single, sequential request for one pair (main thread only)."""
+    if _tv is None:
+        return None
+    try:
+        from tvDatafeed import Interval
+        df = _tv.get_hist(symbol=pair, exchange=EXCHANGE,
+                          interval=Interval.in_5_minute, n_bars=N_BARS)
+        return df_to_rows(df)
+    except Exception as e:
         log(f"{pair}: TradingView error: {e}")
         return None
 
 
 def fetch_all(pairs):
+    """Fetch many pairs using the library's own multi-symbol method, then fill any gaps one by one."""
     out = {}
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for pair, rows in zip(pairs, pool.map(fetch_tv, pairs)):
+    if not pairs or _tv is None:
+        return out
+    try:
+        from tvDatafeed import Interval
+        result = _tv.get_hist_multi(
+            list(pairs), exchange=EXCHANGE, interval=Interval.in_5_minute,
+            n_bars=N_BARS, max_concurrent=10,
+        )
+        if isinstance(result, dict):
+            for key, df in result.items():
+                pair = str(key).split(":")[-1]
+                rows = df_to_rows(df)
+                if rows and pair in pairs:
+                    out[pair] = rows
+    except Exception as e:
+        log(f"Batch fetch failed ({e}); falling back to one-by-one requests")
+    for pair in pairs:
+        if pair not in out:
+            rows = fetch_one(pair)
             if rows:
                 out[pair] = rows
     return out
@@ -138,14 +175,13 @@ def fix_duplicates(data):
     mixed up: refetch those pairs one at a time."""
     seen = {}
     for pair, rows in data.items():
-        key = tuple(rows[-4:])
-        seen.setdefault(key, []).append(pair)
+        seen.setdefault(tuple(rows[-4:]), []).append(pair)
     suspects = [p for group in seen.values() if len(group) > 1 for p in group]
     if not suspects:
         return
     log(f"Identical candles across pairs {suspects}; refetching one by one")
     for pair in suspects:
-        rows = fetch_tv(pair)
+        rows = fetch_one(pair)
         if rows:
             data[pair] = rows
         else:
@@ -195,14 +231,14 @@ def find_signals(rows, boundary, last_alerted_ts):
     return out
 
 
-def confirm_signal(pair, signal, boundary):
-    """Re-fetch this one pair with a fresh connection and make sure the same signal appears."""
+def confirm_signal(pair, signal_found, boundary):
+    """Re-fetch this one pair with a separate request and make sure the same signal appears."""
     time.sleep(1)
-    rows = fetch_tv(pair)
+    rows = fetch_one(pair)
     if not rows:
         return None
     for s in find_signals(rows, boundary, 0):
-        if s[0] == signal[0] and s[1] == signal[1]:
+        if s[0] == signal_found[0] and s[1] == signal_found[1]:
             return s
     return None
 
@@ -233,7 +269,7 @@ def main():
 
     state = load_state()
     connect_tv()
-    if _base is None:
+    if _tv is None:
         log("No data source available; exiting")
         return
 
