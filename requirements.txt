@@ -1,3 +1,5 @@
 requests
 pandas
+websocket-client
+websockets
 tvdatafeed-enhanced==2.2.1
